@@ -32,6 +32,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
 	"net/http"
@@ -536,10 +537,14 @@ func elgamalAggregate(clients [][]elgamalCiphertext, weights []int64) ([]elgamal
 	}
 	var total int64
 	for _, w := range weights {
-		if w <= 0 {
-			return nil, fmt.Errorf("weight %d must be positive", w)
+		// Each weight is checked before it is added, so the sum cannot wrap int64.
+		if w <= 0 || w >= 1<<elgamalWeightBits {
+			return nil, fmt.Errorf("weight %d outside [1, 2^%d)", w, elgamalWeightBits)
 		}
 		total += w
+		if total >= 1<<elgamalWeightBits {
+			break // checkWeight below refuses it
+		}
 	}
 	// The next round's proofs take this aggregate as their global model.
 	if err := checkWeight(total); err != nil {
@@ -866,10 +871,17 @@ type elgamalDecryptRequest struct {
 	MaxAbs      int64  `json:"max_abs"`
 }
 
+// decodeJSON reads exactly one JSON object with only known fields.
 func decodeJSON(r *http.Request, v any) error {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	return dec.Decode(v)
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return fmt.Errorf("request body holds more than one JSON value")
+	}
+	return nil
 }
 
 func decodeInt64s(b64 string) ([]int64, error) {
@@ -1058,6 +1070,11 @@ func elgamalInfoHandler(w http.ResponseWriter, r *http.Request) {
 	n, err := strconv.Atoi(r.URL.Query().Get("n"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Errorf("n: %w", err))
+		return
+	}
+	// Compiling is linear in n and unauthenticated: cap it at the largest chunk.
+	if n < 1 || n > maxElgamalChunk {
+		writeError(w, http.StatusBadRequest, fmt.Errorf("n must be in [1, %d]", maxElgamalChunk))
 		return
 	}
 	cs, err := frontend.Compile(ecc.BN254.ScalarField(), r1cs.NewBuilder, newElgamalCircuit(n))
