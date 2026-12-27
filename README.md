@@ -72,6 +72,16 @@ Two roles, so the verifier never holds proving keys:
 Both roles refuse to start if a key is missing or differs from the manifest.
 ppflx-bench starts both itself from `FL_GNARK_BINARY`.
 
+The service has no authentication, so it listens on `127.0.0.1` unless
+`--host` (or `ZKP_SERVICE_HOST`) says otherwise; put it behind your own network
+controls before passing `--host 0.0.0.0`. Request bodies are capped at
+`--max-body-mb` (default 256), and connections time out while idle or while a
+request is still being read. Every public input must already be reduced: a
+decimal integer (no sign, spaces or leading zeros) or a hex hash (optionally
+`0x`-prefixed), in either case below the field modulus r. A value at or above
+r, a malformed shape, an unknown field or a second JSON value is refused, never
+reduced or ignored.
+
 `./test_gnark_integration.sh` starts both roles from `FL_ZKP_KEYS_DIR` (default:
 `keys/`) and `FL_ZKP_PK_DIR` (default: `~/.cache/ppflx/pk`) and checks a
 prove/verify round trip end to end.

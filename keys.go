@@ -27,6 +27,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -312,11 +313,19 @@ func runServe(args []string) error {
 	keysDir := fs.String("keys-dir", "keys", "directory with the manifest and verifying keys")
 	pkDir := fs.String("pk-dir", "", "directory with proving keys (prover role)")
 	port := fs.String("port", os.Getenv("ZKP_SERVICE_PORT"), "listen port")
+	host := fs.String("host", os.Getenv("ZKP_SERVICE_HOST"), "listen address (default 127.0.0.1; 0.0.0.0 serves every interface)")
+	maxBodyMB := fs.Int("max-body-mb", 256, "largest request body accepted, in MiB")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *port == "" {
 		*port = "9000"
+	}
+	if *host == "" {
+		*host = "127.0.0.1"
+	}
+	if *maxBodyMB < 1 {
+		return fmt.Errorf("--max-body-mb must be at least 1")
 	}
 	s, err := loadStore(*role, *keysDir, *pkDir)
 	if err != nil {
@@ -335,6 +344,24 @@ func runServe(args []string) error {
 		mux.HandleFunc("/verify_light", verifyLightHandler)
 		registerElgamalVerifierRoutes(mux)
 	}
-	log.Printf("gnark ZKP %s listening on :%s (manifest %s)", *role, *port, s.manifestHash[:12])
-	return http.ListenAndServe(":"+*port, mux)
+	srv := newServer(net.JoinHostPort(*host, *port), mux, int64(*maxBodyMB)<<20)
+	log.Printf("gnark ZKP %s listening on %s (manifest %s)", *role, srv.Addr, s.manifestHash[:12])
+	return srv.ListenAndServe()
+}
+
+// newServer caps every request body and sets timeouts for reading a request
+// and for idle connections. There is no write timeout: a proof can take
+// minutes, and the client sets its own read timeout.
+func newServer(addr string, h http.Handler, maxBody int64) *http.Server {
+	limited := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+		h.ServeHTTP(w, r)
+	})
+	return &http.Server{
+		Addr:              addr,
+		Handler:           limited,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       10 * time.Minute,
+		IdleTimeout:       2 * time.Minute,
+	}
 }

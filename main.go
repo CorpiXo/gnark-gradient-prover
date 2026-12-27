@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"math/big"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 
@@ -130,15 +132,18 @@ func computeHash(weights []*big.Int) (*big.Int, error) {
 	return out.BigInt(new(big.Int)), nil
 }
 
+var decimalDigits = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
+
+// parseBigInt parses a non-negative decimal integer written canonically: no
+// sign, spaces or leading zeros, so each value has one spelling.
 func parseBigInt(value string) (*big.Int, error) {
-	clean := strings.TrimSpace(value)
-	if clean == "" {
+	if value == "" {
 		return nil, fmt.Errorf("missing integer")
 	}
-	result, ok := new(big.Int).SetString(clean, 10)
-	if !ok {
-		return nil, fmt.Errorf("invalid integer: %s", value)
+	if !decimalDigits.MatchString(value) {
+		return nil, fmt.Errorf("invalid integer %q: want decimal digits without sign or leading zeros", value)
 	}
+	result, _ := new(big.Int).SetString(value, 10)
 	return result, nil
 }
 
@@ -154,7 +159,7 @@ func keyStatus(err error) int {
 func proveHandler(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	var req proofRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
@@ -168,17 +173,9 @@ func proveHandler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	boundSq, err := parseBigInt(req.BoundSq)
+	boundSq, err := positiveFieldInt(req.BoundSq, "bound_sq")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	if boundSq.Sign() <= 0 {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("bound_sq must be positive"))
-		return
-	}
-	if boundSq.Cmp(ecc.BN254.ScalarField()) >= 0 {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("bound_sq exceeds field size"))
 		return
 	}
 	padded, err := padWeights(weights, k.n)
@@ -235,7 +232,7 @@ func proveHandler(w http.ResponseWriter, r *http.Request) {
 func verifyHandler(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	var req proofRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
@@ -260,7 +257,9 @@ func verifyHandler(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	boundSq, err := parseBigInt(req.BoundSq)
+	// A public input is reduced mod r inside the witness, so B and B + r would
+	// verify alike: accept only the canonical value.
+	boundSq, err := positiveFieldInt(req.BoundSq, "bound_sq")
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -324,7 +323,7 @@ func verifyHandler(w http.ResponseWriter, r *http.Request) {
 func verifyLightHandler(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	var req verifyLightRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
@@ -340,31 +339,24 @@ func verifyLightHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(req.Shape) == 0 {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("shape must not be empty"))
-		return
-	}
-	n := 1
-	for _, d := range req.Shape {
-		n *= d
-	}
-	if n <= 0 || n > k.n {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("shape holds %d values; the circuit takes at most %d", n, k.n))
+	n, err := shapeSize(req.Shape, k.n)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
 		return
 	}
 
-	// Parse public inputs.
-	boundSq, err := parseBigInt(req.BoundSq)
+	// Public inputs, each the canonical field element: the witness reduces mod r,
+	// so H and H + r (or B and B + r) would otherwise verify alike.
+	boundSq, err := positiveFieldInt(req.BoundSq, "bound_sq")
 	if err != nil {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("bound_sq: %w", err))
+		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	hashBytes, err := decodeHex(req.HashHex)
+	hashVal, err := canonicalFieldHex(req.HashHex, "hash_hex")
 	if err != nil {
-		writeError(w, http.StatusBadRequest, fmt.Errorf("hash_hex: %w", err))
+		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	hashVal := new(big.Int).SetBytes(hashBytes)
 
 	// Decode proof.
 	proofBytes, err := base64.StdEncoding.DecodeString(req.ProofB64)
@@ -408,22 +400,63 @@ func verifyLightHandler(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// decodeHex parses a hex string (with or without 0x prefix) into bytes.
+var hexDigits = regexp.MustCompile(`^[0-9a-fA-F]+$`)
+
+// decodeHex parses an even number of hex digits, optionally prefixed with 0x,
+// into bytes. Signs, spaces and odd lengths are refused.
 func decodeHex(s string) ([]byte, error) {
-	clean := strings.TrimPrefix(strings.TrimSpace(s), "0x")
-	if len(clean)%2 != 0 {
-		clean = "0" + clean
+	clean := strings.TrimPrefix(s, "0x")
+	if clean == "" || len(clean)%2 != 0 || !hexDigits.MatchString(clean) {
+		return nil, fmt.Errorf("want an even number of hex digits, optionally prefixed with 0x")
 	}
-	var buf []byte
-	for i := 0; i < len(clean); i += 2 {
-		var b byte
-		_, err := fmt.Sscanf(clean[i:i+2], "%02x", &b)
-		if err != nil {
-			return nil, fmt.Errorf("invalid hex at pos %d: %w", i, err)
+	return hex.DecodeString(clean)
+}
+
+// canonicalFieldHex parses a field element written in hex (1 to 64 digits,
+// optionally prefixed with 0x; the prover writes it without leading zeros)
+// and requires it to be below r.
+func canonicalFieldHex(s, name string) (*big.Int, error) {
+	clean := strings.TrimPrefix(s, "0x")
+	if clean == "" || len(clean) > 64 || !hexDigits.MatchString(clean) {
+		return nil, fmt.Errorf("%s: want 1 to 64 hex digits, optionally prefixed with 0x", name)
+	}
+	v, _ := new(big.Int).SetString(clean, 16)
+	if v.Cmp(bn254R) >= 0 {
+		return nil, fmt.Errorf("%s must be in [0, r)", name)
+	}
+	return v, nil
+}
+
+// positiveFieldInt parses a decimal integer in (0, r).
+func positiveFieldInt(s, name string) (*big.Int, error) {
+	v, err := canonicalFieldInt(s, name)
+	if err != nil {
+		return nil, err
+	}
+	if v.Sign() <= 0 {
+		return nil, fmt.Errorf("%s must be positive", name)
+	}
+	return v, nil
+}
+
+// shapeSize returns the number of values a shape holds, refusing empty shapes,
+// non-positive dimensions and any product above limit (checked before each
+// multiplication, so it cannot wrap).
+func shapeSize(shape []int, limit int) (int, error) {
+	if len(shape) == 0 {
+		return 0, fmt.Errorf("shape must not be empty")
+	}
+	n := 1
+	for _, d := range shape {
+		if d <= 0 {
+			return 0, fmt.Errorf("shape dimension %d must be positive", d)
 		}
-		buf = append(buf, b)
+		if n > limit/d {
+			return 0, fmt.Errorf("shape %v holds more than the circuit's %d values", shape, limit)
+		}
+		n *= d
 	}
-	return buf, nil
+	return n, nil
 }
 
 func writeError(w http.ResponseWriter, status int, err error) {
